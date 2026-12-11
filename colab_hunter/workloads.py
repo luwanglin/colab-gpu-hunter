@@ -136,6 +136,7 @@ def wait_health(url, proc=None, timeout_sec=300):
         return
     STAGE["name"] = "waiting-health"
     deadline = time.time() + timeout_sec
+    last_log_emit = 0.0
     while time.time() < deadline:
         if proc is not None and proc.poll() is not None:
             tail = ""
@@ -149,6 +150,15 @@ def wait_health(url, proc=None, timeout_sec=300):
                     return
         except Exception:
             pass
+        now_t = time.time()
+        if now_t - last_log_emit >= 20 and os.path.exists("/tmp/cgh_worker.log"):
+            try:
+                lines = [ln.strip() for ln in open("/tmp/cgh_worker.log", errors="replace").read()[-4000:].splitlines() if ln.strip()]
+                if lines:
+                    print(f"  [worker] {{lines[-1][:180]}}", flush=True)
+            except Exception:
+                pass
+            last_log_emit = now_t
         time.sleep(2)
     tail = open("/tmp/cgh_worker.log", errors="replace").read()[-2000:] if os.path.exists("/tmp/cgh_worker.log") else ""
     raise RuntimeError(f"Worker health check timed out after {{timeout_sec}}s ({{url}}):\\n{{tail}}")
@@ -198,7 +208,7 @@ try:
         if worker_ready and tunnel_ready and (not SPEC["llama_min_vram_mib"] or serves_selected_model(API_KEY)):
             print("BOOTSTRAP_OK", flush=True)
             raise SystemExit(0)
-    subprocess.run("pkill -f 'llama-server|cgh_tun_loop|cgh_custom_worker' || true", shell=True)
+    subprocess.run("pkill -f 'llama-server|cgh_tun_loop|cgh_custom_worker|cgh_cf_tunnel_loop|cloudflared|vllm serve' || true", shell=True)
     time.sleep(1)
 
     need_apt = []
@@ -229,7 +239,8 @@ try:
         log_f = open("/tmp/cgh_worker.log", "w")
         worker_proc = subprocess.Popen(cmd, env=env, stdout=log_f, stderr=subprocess.STDOUT, start_new_session=True)
         print(f"WORKLOAD_KIND=custom_script pid={{worker_proc.pid}}", flush=True)
-        wait_health(SPEC.get("health_url"), proc=worker_proc, timeout_sec=300)
+        health_timeout = int(env.get("CGH_HEALTH_TIMEOUT_SEC", "300") or "300")
+        wait_health(SPEC.get("health_url"), proc=worker_proc, timeout_sec=health_timeout)
 
     elif kind == "llama_cpp":
         os.makedirs("/tmp/llamabin", exist_ok=True)
@@ -352,14 +363,20 @@ def build_probe_script(cfg: HunterConfig) -> str:
     kind = cfg.workload.kind
     health_url = cfg.workload.health_url if kind != "noop" else ""
     check_tun = cfg.tunnel.enabled
+    check_cf = bool((cfg.workload.extra_env or {}).get("CF_WORKER_URL"))
     return (
         "import subprocess, urllib.request\n"
         "from pathlib import Path\n"
         f"kind = {kind!r}\n"
         f"hurl = {health_url!r}\n"
         f"need_tun = {check_tun!r}\n"
-        "alive = True if kind == 'noop' else (subprocess.run('pgrep -f \"llama-server|cgh_custom_worker\"', shell=True).returncode == 0)\n"
-        "tun = True if not need_tun else (subprocess.run('pgrep -f \"cgh_tun_loop\"', shell=True).returncode == 0)\n"
+        f"need_cf = {check_cf!r}\n"
+        "alive = True if kind == 'noop' else (subprocess.run('pgrep -f \"llama-server|cgh_custom_worker|vllm\"', shell=True).returncode == 0)\n"
+        "tun = True\n"
+        "if need_tun:\n"
+        "    tun = (subprocess.run('pgrep -f \"cgh_tun_loop\"', shell=True).returncode == 0)\n"
+        "elif need_cf:\n"
+        "    tun = (subprocess.run('pgrep -f \"cloudflared\"', shell=True).returncode == 0)\n"
         "ok = True if not hurl else False\n"
         "if hurl:\n"
         "    try:\n"
@@ -415,10 +432,17 @@ def check_vps_port(tunnel: TunnelConfig) -> dict:
         return {"skipped": False, "open": False, "error": str(exc)}
 
 
-def verify_public_route(tunnel: TunnelConfig, api_key_path: Path | None = None, *, attempts: int = 4, timeout: int = 12) -> tuple[bool, str]:
-    if not tunnel.enabled or not tunnel.public_probe_url:
+def verify_public_route(
+    tunnel: TunnelConfig,
+    api_key_path: Path | None = None,
+    *,
+    attempts: int = 4,
+    timeout: int = 12,
+    force_probe: bool = False,
+) -> tuple[bool, str]:
+    if (not tunnel.enabled and not force_probe) or not tunnel.public_probe_url:
         return True, "probe_disabled"
-    headers = {}
+    headers = {"User-Agent": "colab-gpu-hunter/1.0"}
     if api_key_path and api_key_path.is_file():
         headers["Authorization"] = f"Bearer {api_key_path.read_text(encoding='utf-8').strip()}"
     url = tunnel.public_probe_url

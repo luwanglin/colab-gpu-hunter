@@ -12,6 +12,7 @@ import signal
 import subprocess
 import sys
 import time
+import urllib.request
 from datetime import datetime
 from dataclasses import replace
 from pathlib import Path
@@ -42,6 +43,40 @@ def now_str() -> str:
 
 def log(msg: str) -> None:
     print(f"[{now_str()}] {msg}", flush=True)
+
+
+def _report_cf_state(
+    cfg: HunterConfig,
+    state: str,
+    stage: str = "",
+    gpu: str = "",
+    clear_backend: bool = False,
+) -> None:
+    extra = cfg.workload.extra_env or {}
+    base = (extra.get("CF_WORKER_URL") or "").strip().rstrip("/")
+    token = (extra.get("CF_INTERNAL_TOKEN") or "").strip()
+    if not base or not token:
+        return
+    payload: dict[str, object] = {"state": state, "stage": stage}
+    if gpu:
+        payload["gpu"] = gpu
+    if clear_backend:
+        payload["backendUrl"] = ""
+    try:
+        req = urllib.request.Request(
+            f"{base}/internal/state",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "X-Internal-Token": token,
+                "User-Agent": "colab-gpu-hunter/1.0",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=8) as r:
+            r.read()
+    except Exception as exc:
+        log(f"CF worker state sync warning ({state}): {exc}")
 
 
 def read_running_pid(pid_path: Path) -> int | None:
@@ -247,7 +282,8 @@ def recover_bootstrap(client, cfg, account, session, endpoint, cell, deadline, s
         return int(deadline - time.monotonic())
 
     def boot(timeout):
-        idle = min(900, max(1, timeout - 15))
+        max_exec = int((cfg.workload.extra_env or {}).get("CGH_BOOTSTRAP_TIMEOUT_SEC", "900") or "900")
+        idle = min(max_exec, max(1, timeout - 15))
         result = client.run(account, ["exec", "-s", session, "--timeout", str(idle)],
                             stdin_text=cell, timeout=timeout, req_timeout=idle)
         log(f"Remote bootstrap output:\n{result[1][-3000:]}")
@@ -255,7 +291,8 @@ def recover_bootstrap(client, cfg, account, session, endpoint, cell, deadline, s
 
     if stopped() or left() < 1:
         return None
-    rc, output = boot(min(960, left()))
+    first_budget = int((cfg.workload.extra_env or {}).get("CGH_BOOTSTRAP_TIMEOUT_SEC", "900") or "900") + 60
+    rc, output = boot(min(first_budget, left()))
     if rc == 0 and "BOOTSTRAP_OK" in output.splitlines():
         return output
 
@@ -277,7 +314,11 @@ def recover_bootstrap(client, cfg, account, session, endpoint, cell, deadline, s
             break
         if assigned and endpoint and assigned[0] == endpoint and left() > 0 and not stopped():
             healthy, detail = verify_public_route(
-                cfg.tunnel, cfg.workload.api_key_path, attempts=1, timeout=min(8, left()),
+                cfg.tunnel,
+                cfg.workload.api_key_path,
+                attempts=1,
+                timeout=min(8, left()),
+                force_probe=bool((cfg.workload.extra_env or {}).get("CF_WORKER_URL")),
             )
             if healthy and detail != "probe_disabled":
                 return output
@@ -353,6 +394,7 @@ def _hunt_cycle(cfg: HunterConfig, client: ColabClient, args: argparse.Namespace
             if demand_gate:
                 act = fetch_activity(cfg.demand)
                 if is_demand_active(act, args.idle_min, min_ts=demand_state["min_ts"]) is False:
+                    _report_cf_state(cfg, "sleeping", stage="Idle (0 CU standby)", clear_backend=True)
                     if args.once:
                         log(f"No recent traffic (idle {fmt_age(act.get('idle_sec'))} >= {args.idle_min}m); skipping.")
                         return 2
@@ -367,11 +409,13 @@ def _hunt_cycle(cfg: HunterConfig, client: ColabClient, args: argparse.Namespace
                     continue
 
             round_num += 1
+            _report_cf_state(cfg, "waking", stage=f"Requesting Colab GPU ({'/'.join(gpu_order)}), round {round_num}")
             if args.max_wait > 0 and (time.time() - hunt_t0) >= args.max_wait:
                 log(f"Reached max_wait={args.max_wait}s without acquiring {gpu_order}; exiting (0 CU spent).")
                 return 2
 
             pause_seconds = None
+            rate_limited = False
             for acct in available:
                 if demand_gate:
                     act = fetch_activity(cfg.demand)
@@ -395,11 +439,16 @@ def _hunt_cycle(cfg: HunterConfig, client: ColabClient, args: argparse.Namespace
                     out_lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
                     reason = " | ".join(out_lines[-3:]) if out_lines else f"exit={rc}"
                     log(f"[{acct}] {gpu_try} unavailable ({dt_s:.1f}s, rc={rc}): {reason[:220]}")
-                    pause_seconds = allocation_backoff(out, args.interval)
-                    if pause_seconds is not None:
-                        pause_seconds = jittered_interval(args.interval, args.jitter, minimum=pause_seconds)
-                        log(f"Colab requested backoff; pausing all allocation attempts for {pause_seconds}s")
-                        break
+                    backoff = allocation_backoff(out, args.interval)
+                    if backoff is not None:
+                        jittered = jittered_interval(args.interval, args.jitter, minimum=backoff)
+                        pause_seconds = max(pause_seconds or 0, jittered)
+                        if re.search(r"\b429\b|\bToo Many Requests\b", out, re.I):
+                            rate_limited = True
+                            log(f"Colab requested rate-limit backoff; pausing all allocation attempts for {pause_seconds}s")
+                            break
+                        log(f"[{acct}] {gpu_try} capacity unavailable (503); will try next GPU tier in round before {pause_seconds}s pause")
+                        continue
                     if rc == 124 or re.search(r"\b(?:readtimeout(?:error)?|timeout(?:error)?|timed out)\b", out, re.I):
                         session = client.named_session(acct, sess)
                         if session and session[1] in gpu_order:
@@ -409,7 +458,7 @@ def _hunt_cycle(cfg: HunterConfig, client: ColabClient, args: argparse.Namespace
                             log(f"[{acct}] Confirmed named {acquired_gpu} session after timeout ({endpoint})")
                         # The server may still be finishing this allocation.
                         break
-                if acquired or pause_seconds is not None:
+                if acquired or rate_limited:
                     break
 
             if acquired:
@@ -462,6 +511,7 @@ def _hunt_cycle(cfg: HunterConfig, client: ColabClient, args: argparse.Namespace
                 log_fn=log,
             )
             bootstrap_failed = True
+            _report_cf_state(cfg, "bootstrapping", stage=f"Acquired Colab {acquired_gpu}, starting setup", gpu=acquired_gpu)
             out_b = recover_bootstrap(
                 client, cfg, acquired_acct, sess, endpoint, boot_code or build_remote_bootstrap_py(cfg),
                 acquired_at + STARTUP_BUDGET_SECONDS, lambda: stop_flag["stop"],
@@ -477,8 +527,9 @@ def _hunt_cycle(cfg: HunterConfig, client: ColabClient, args: argparse.Namespace
             bootstrap_failed = False
 
         route_ok = False
+        use_cf_probe = bool((cfg.workload.extra_env or {}).get("CF_WORKER_URL"))
         if not awaiting_probe:
-            route_ok, detail = verify_public_route(cfg.tunnel, cfg.workload.api_key_path)
+            route_ok, detail = verify_public_route(cfg.tunnel, cfg.workload.api_key_path, force_probe=use_cf_probe)
             log(f"Route verification: ok={route_ok} detail={detail} hw={hw_desc}")
             if not route_ok:
                 send_notify(
@@ -519,7 +570,7 @@ def _hunt_cycle(cfg: HunterConfig, client: ColabClient, args: argparse.Namespace
                 last_reqs = st["reqs"]
             if st["ok"] and st["alive"]:
                 if st["tun"] and not route_ok:
-                    route_ok, detail = verify_public_route(cfg.tunnel, cfg.workload.api_key_path)
+                    route_ok, detail = verify_public_route(cfg.tunnel, cfg.workload.api_key_path, force_probe=use_cf_probe)
                     if route_ok:
                         log(f"Public route recovered: {detail}")
                         send_notify(
@@ -577,7 +628,14 @@ def _hunt_cycle(cfg: HunterConfig, client: ColabClient, args: argparse.Namespace
                 log(f"[{acquired_acct}] Retaining {acquired_gpu} session {sess} for takeover or explicit release.")
             else:
                 log(f"Releasing [{acquired_acct}] Colab session {sess}...")
-                if not client.release_endpoint(acquired_acct, endpoint):
+                released = client.release_endpoint(acquired_acct, endpoint)
+                if not released:
+                    # Session may already have been reclaimed by Colab (e.g. after host sleep)
+                    if client.named_session(acquired_acct, sess) is None:
+                        log(f"[{acquired_acct}] Confirmed {sess} is already gone on server.")
+                        released = True
+                if not released:
+                    _report_cf_state(cfg, "sleeping", stage=f"{release_reason} (release unconfirmed)", clear_backend=True)
                     raise RuntimeError(f"Could not confirm release of {endpoint}")
                 end_u = client.parse_usage(acquired_acct)
                 spent = (
@@ -590,6 +648,7 @@ def _hunt_cycle(cfg: HunterConfig, client: ColabClient, args: argparse.Namespace
                     f"[{acquired_acct}] Released {sess} | reason={release_reason} | uptime={run_min:.0f}m "
                     f"| spent={spent} CU | remaining={end_u['balance_cu']} CU | active={end_u['active_count']}"
                 )
+                _report_cf_state(cfg, "sleeping", stage=str(release_reason or "released"), clear_backend=True)
                 send_notify(
                     f"Colab {acquired_gpu} Offline",
                     f"Account: {cfg.accounts[acquired_acct].label}\nReason: {release_reason} ({run_min:.0f}m)\nSpent: {spent} CU | Remaining: {end_u['balance_cu']} CU",

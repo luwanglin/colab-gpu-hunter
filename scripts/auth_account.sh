@@ -20,7 +20,7 @@ chmod 700 "$GCLOUD_DIR"
 echo "Authorizing Google Colab ADC credentials for slot: ${SLOT}"
 echo "Credentials will be stored isolated under: ${GCLOUD_DIR}"
 CLOUDSDK_CONFIG="$GCLOUD_DIR" gcloud auth application-default login \
-  --scopes="https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/colaboratory"
+  --scopes="openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory"
 
 ADC_FILE="${GCLOUD_DIR}/application_default_credentials.json"
 if [[ -f "$ADC_FILE" ]]; then

@@ -83,6 +83,8 @@ class DemandConfig:
     vps_ssh_alias: str = ""
     local_status_port: int = 18940
     poll_sec: int = 20
+    auth_header_name: str = ""
+    auth_header_value: str = ""
 
 
 @dataclass
@@ -232,12 +234,25 @@ def load_config(raw_path: str | None = None) -> HunterConfig:
     )
 
     d_raw = data.get("demand") or {}
+    w_raw = data.get("workload") or {}
+    w_extra = {str(k): str(v) for k, v in (w_raw.get("extra_env") or {}).items()}
+    d_status_url = str(d_raw.get("status_url") or "").strip()
+    d_auth_name = str(d_raw.get("auth_header_name") or "").strip()
+    d_auth_val = str(d_raw.get("auth_header_value") or "").strip()
+    if not d_auth_name and not d_auth_val:
+        cf_base = w_extra.get("CF_WORKER_URL", "").strip().rstrip("/")
+        cf_tok = w_extra.get("CF_INTERNAL_TOKEN", "").strip()
+        if cf_base and cf_tok and d_status_url.startswith(cf_base):
+            d_auth_name = "X-Internal-Token"
+            d_auth_val = cf_tok
     demand = DemandConfig(
         enabled=bool(d_raw.get("enabled", False)),
-        status_url=str(d_raw.get("status_url") or "").strip(),
+        status_url=d_status_url,
         vps_ssh_alias=str(d_raw.get("vps_ssh_alias") or tunnel.vps_ssh_alias).strip(),
         local_status_port=int(d_raw.get("local_status_port", 18940)),
         poll_sec=int(d_raw.get("poll_sec", 20)),
+        auth_header_name=d_auth_name,
+        auth_header_value=d_auth_val,
     )
 
     n_raw = data.get("notify") or {}
@@ -250,7 +265,6 @@ def load_config(raw_path: str | None = None) -> HunterConfig:
         telegram_vps_relay_alias=str(n_raw.get("telegram_vps_relay_alias") or "").strip(),
     )
 
-    w_raw = data.get("workload") or {}
     custom_p = expand_path(w_raw.get("custom_script_path"))
     if custom_p and not custom_p.is_absolute():
         custom_p = (cfg_path.parent / custom_p).resolve()
@@ -266,7 +280,7 @@ def load_config(raw_path: str | None = None) -> HunterConfig:
         llama_gguf_entry=str(w_raw.get("llama_gguf_entry") or "").strip(),
         llama_mmproj=str(w_raw.get("llama_mmproj") or "").strip(),
         llama_min_vram_mib=int(w_raw.get("llama_min_vram_mib") or 0),
-        extra_env={str(k): str(v) for k, v in (w_raw.get("extra_env") or {}).items()},
+        extra_env=w_extra,
     )
 
     g_raw = data.get("gcp") or {}

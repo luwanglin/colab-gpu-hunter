@@ -159,7 +159,10 @@ def fetch_activity(demand_cfg: DemandConfig) -> dict:
     err = ""
     if demand_cfg.status_url:
         try:
-            req = urllib.request.Request(demand_cfg.status_url, headers={"Cache-Control": "no-cache"})
+            headers = {"Cache-Control": "no-cache", "User-Agent": "colab-gpu-hunter/1.0"}
+            if demand_cfg.auth_header_name and demand_cfg.auth_header_value:
+                headers[demand_cfg.auth_header_name] = demand_cfg.auth_header_value
+            req = urllib.request.Request(demand_cfg.status_url, headers=headers)
             with urllib.request.urlopen(req, timeout=6) as r:
                 if r.status == 200:
                     return parse_activity_json(r.read().decode("utf-8", errors="ignore"))

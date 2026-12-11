@@ -141,6 +141,17 @@ class TestWorkloadsAndCli(unittest.TestCase):
             ast.parse(build_remote_bootstrap_py(cfg))
             ast.parse(build_probe_script(cfg))
 
+            cfg.workload.kind = "custom_script"
+            cfg.workload.custom_script_path = REPO_ROOT / "workloads" / "vllm_qwen4_fp8.sh"
+            cfg.tunnel.enabled = False
+            cfg.workload.extra_env = {"CF_WORKER_URL": "https://demo.workers.dev", "CGH_HEALTH_TIMEOUT_SEC": "1080"}
+            ast.parse(build_remote_bootstrap_py(cfg))
+            probe_cf = build_probe_script(cfg)
+            ast.parse(probe_cf)
+            self.assertIn("cloudflared", probe_cf)
+            cfg.tunnel.enabled = True
+            cfg.workload.extra_env = {}
+
             cfg.workload.kind = "llama_cpp"
             cfg.workload.llama_gguf_entry = "model.gguf"
             cfg.workload.llama_gguf_files = [{"url": "https://example.com/model.gguf", "filename": "model.gguf"}]

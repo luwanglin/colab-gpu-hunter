@@ -20,3 +20,9 @@ build/
 
 # OS files
 .DS_Store
+
+# Cloudflare Worker local deps/state and account-specific config
+cf-worker/node_modules/
+cf-worker/.wrangler/
+cf-worker/public/
+cf-worker/wrangler.toml
