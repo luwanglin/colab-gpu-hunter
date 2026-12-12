@@ -1,4 +1,19 @@
 import { renderColabStatusOverlaySnippet, renderLoginGateHtml } from "./gate.js";
+import {
+  createUser,
+  deleteUser,
+  findUserByApiKey,
+  findUserById,
+  findUserByPasscode,
+  getUsageReport,
+  hmacHex,
+  listUsers,
+  nowSec,
+  recordChatUsage,
+  recordWakeUsage,
+  touchUserSeen,
+  updateUser,
+} from "./usage.js";
 
 const STATE_KEY = "qwen4_state_v1";
 const LOGIN_RL_PREFIX = "rl_login_v1:";
@@ -13,24 +28,38 @@ const BASE_SECURITY_HEADERS = {
   "Referrer-Policy": "no-referrer",
 };
 
-// llama.cpp-specific fields rejected or ignored by vLLM OpenAI server
+// llama.cpp-specific fields rejected or ignored by SGLang / vLLM OpenAI servers
 const LLAMA_CPP_ONLY_KEYS = [
   "return_progress",
   "sse_ping_interval",
   "reasoning_format",
   "reasoning_control",
+  "reasoning_in_content",
   "timings_per_token",
   "dynatemp_range",
   "dynatemp_exponent",
   "xtc_probability",
   "xtc_threshold",
   "typ_p",
+  "top_n_sigma",
   "repeat_last_n",
   "repeat_penalty",
   "dry_multiplier",
   "dry_base",
   "dry_allowed_length",
   "dry_penalty_last_n",
+  "dry_sequence_breakers",
+  "mirostat",
+  "mirostat_tau",
+  "mirostat_eta",
+  "min_keep",
+  "n_probs",
+  "post_sampling_probs",
+  "grammar",
+  "grammar_lazy",
+  "grammar_triggers",
+  "preserved_tokens",
+  "lora",
   "samplers",
   "backend_sampling",
   "thinking_budget_tokens",
@@ -40,10 +69,6 @@ const LLAMA_CPP_ONLY_KEYS = [
   "continue_final_message",
   "add_generation_prompt",
 ];
-
-function nowSec() {
-  return Math.floor(Date.now() / 1000);
-}
 
 function jsonResp(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
@@ -68,21 +93,6 @@ function timingSafeEqualStr(a, b) {
     diff |= (ab[i] || 0) ^ (bb[i] || 0);
   }
   return diff === 0;
-}
-
-async function hmacHex(secret, message) {
-  const enc = new TextEncoder();
-  const key = await crypto.subtle.importKey(
-    "raw",
-    enc.encode(secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"]
-  );
-  const sig = await crypto.subtle.sign("HMAC", key, enc.encode(message));
-  return [...new Uint8Array(sig)]
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
 }
 
 async function sha256Hex(text) {
@@ -126,23 +136,51 @@ function computeLockDurationSec(fails) {
   return 0;
 }
 
-async function createSessionToken(secret) {
+function encodeB64Url(str) {
+  return btoa(str).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function decodeB64Url(b64) {
+  try {
+    const padded = b64.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((b64.length + 3) % 4);
+    return atob(padded);
+  } catch {
+    return "";
+  }
+}
+
+async function createSessionToken(secret, { userId = "admin", role = "admin" } = {}) {
   const exp = nowSec() + SESSION_TTL_SEC;
   const nonce = crypto.randomUUID().replace(/-/g, "").slice(0, 16);
-  const payload = `v1.${exp}.${nonce}`;
+  const uidEnc = encodeB64Url(String(userId || "admin"));
+  const safeRole = role === "admin" ? "admin" : "user";
+  const payload = `v2.${exp}.${uidEnc}.${safeRole}.${nonce}`;
   const sig = await hmacHex(secret, payload);
   return `${payload}.${sig}`;
 }
 
 async function verifySessionToken(secret, token) {
-  if (!secret || !token) return false;
+  if (!secret || !token) return null;
   const parts = token.split(".");
-  if (parts.length !== 4 || parts[0] !== "v1") return false;
-  const exp = Number(parts[1]);
-  if (!Number.isFinite(exp) || exp < nowSec()) return false;
-  const payload = `${parts[0]}.${parts[1]}.${parts[2]}`;
-  const expected = await hmacHex(secret, payload);
-  return timingSafeEqualStr(expected, parts[3]);
+  if (parts.length === 4 && parts[0] === "v1") {
+    const exp = Number(parts[1]);
+    if (!Number.isFinite(exp) || exp < nowSec()) return null;
+    const payload = `${parts[0]}.${parts[1]}.${parts[2]}`;
+    const expected = await hmacHex(secret, payload);
+    if (!timingSafeEqualStr(expected, parts[3])) return null;
+    return { userId: "admin", role: "admin" };
+  }
+  if (parts.length === 6 && parts[0] === "v2") {
+    const exp = Number(parts[1]);
+    if (!Number.isFinite(exp) || exp < nowSec()) return null;
+    const payload = `${parts[0]}.${parts[1]}.${parts[2]}.${parts[3]}.${parts[4]}`;
+    const expected = await hmacHex(secret, payload);
+    if (!timingSafeEqualStr(expected, parts[5])) return null;
+    const userId = decodeB64Url(parts[2]);
+    if (!userId) return null;
+    return { userId, role: parts[3] === "admin" ? "admin" : "user" };
+  }
+  return null;
 }
 
 function parseCookies(cookieHeader) {
@@ -158,24 +196,43 @@ function parseCookies(cookieHeader) {
   return out;
 }
 
-async function isCookieAuthed(request, env) {
-  if (!env.ACCESS_PASSCODE) return true;
+async function resolveCookieIdentity(request, env) {
+  if (!env.ACCESS_PASSCODE) {
+    return { authed: true, userId: "admin", label: "管理员", role: "admin", channel: "web", isRoot: true };
+  }
   const cookies = parseCookies(request.headers.get("Cookie") || "");
   const sess = cookies[COOKIE_NAME];
-  return verifySessionToken(env.SESSION_SECRET || env.ACCESS_PASSCODE, sess);
+  const parsed = await verifySessionToken(env.SESSION_SECRET || env.ACCESS_PASSCODE, sess);
+  if (!parsed) return { authed: false };
+  if (parsed.userId === "admin") {
+    return { authed: true, userId: "admin", label: "管理员", role: "admin", channel: "web", isRoot: true };
+  }
+  if (env.USAGE_DB) {
+    const u = await findUserById(env, parsed.userId);
+    if (!u || !u.enabled) {
+      return { authed: false, revoked: true };
+    }
+    return { authed: true, userId: u.id, label: u.label, role: u.role, channel: "web", isRoot: false };
+  }
+  return { authed: true, userId: parsed.userId, label: parsed.userId, role: parsed.role, channel: "web", isRoot: false };
 }
 
-function isBearerAuthed(request, env) {
+async function resolveClientIdentity(request, env) {
   const auth = request.headers.get("Authorization") || "";
-  if (!auth.toLowerCase().startsWith("bearer ")) return false;
-  const supplied = auth.slice(7).trim();
-  if (!env.API_KEY) return false;
-  return timingSafeEqualStr(supplied, env.API_KEY);
-}
-
-async function isClientAuthed(request, env) {
-  if (isBearerAuthed(request, env)) return true;
-  return isCookieAuthed(request, env);
+  if (auth.toLowerCase().startsWith("bearer ")) {
+    const supplied = auth.slice(7).trim();
+    if (env.API_KEY && timingSafeEqualStr(supplied, env.API_KEY)) {
+      return { authed: true, userId: "admin", label: "管理员", role: "admin", channel: "api", isRoot: true };
+    }
+    if (env.USAGE_DB && supplied) {
+      const u = await findUserByApiKey(env, supplied);
+      if (u && u.enabled) {
+        return { authed: true, userId: u.id, label: u.label, role: u.role, channel: "api", isRoot: false };
+      }
+    }
+    return { authed: false };
+  }
+  return resolveCookieIdentity(request, env);
 }
 
 function isInternalAuthed(request, env) {
@@ -191,6 +248,7 @@ function defaultState(env) {
     gpu: "",
     vramMib: 0,
     model: env.MODEL_ID || "qwen4-35b-a3b",
+    engine: "",
     backendUrl: "",
     updatedAt: 0,
     bootStartedAt: 0,
@@ -235,7 +293,7 @@ async function touchActivity(env, st, { forceWake = false } = {}) {
   return st;
 }
 
-function buildPublicStatus(st, env, authed) {
+function buildPublicStatus(st, env, authed, user = null) {
   const ts = nowSec();
   const lastTs = Number(st.lastTs || 0);
   const idleSec = lastTs > 0 ? Math.max(0, ts - lastTs) : 999999;
@@ -252,12 +310,14 @@ function buildPublicStatus(st, env, authed) {
     gpu: st.gpu || "",
     vramMib: Number(st.vramMib || 0),
     model: st.model || env.MODEL_ID || "qwen4-35b-a3b",
+    engine: st.engine || "",
     warm,
     backend: warm ? "colab" : "",
     bootElapsedSec,
     idleMinHint: Number(env.IDLE_MIN_HINT || 30),
     authed,
     authRequired: Boolean(env.ACCESS_PASSCODE),
+    ...(user ? { user } : {}),
     activity: {
       lastTs,
       idleSec,
@@ -269,6 +329,8 @@ function buildPublicStatus(st, env, authed) {
 function buildLlamaProps(st, env) {
   const modelId = st.model || env.MODEL_ID || "qwen4-35b-a3b";
   const gpuTag = st.gpu ? ` · ${st.gpu}` : "";
+  const engineLabel =
+    st.engine === "sglang" ? "SGLang" : st.engine === "vllm" ? "vLLM" : "SGLang";
   return {
     default_generation_settings: {
       id: 0,
@@ -351,7 +413,7 @@ function buildLlamaProps(st, env) {
     },
     bos_token: "<|endoftext|>",
     eos_token: "<|im_end|>",
-    build_info: `vLLM Qwen4-35B-A3B-FP8${gpuTag}`,
+    build_info: `${engineLabel} Qwen4-35B-A3B-FP8${gpuTag}`,
     ui_settings: {
       showMessageStats: true,
       alwaysShowMessageStats: true,
@@ -403,19 +465,32 @@ function estimatePromptTokens(messages) {
   }
 }
 
+function extractReasoningTokens(usage) {
+  if (!usage || typeof usage !== "object") return 0;
+  if (typeof usage.reasoning_tokens === "number") return usage.reasoning_tokens;
+  if (typeof usage.completion_tokens_details?.reasoning_tokens === "number") {
+    return usage.completion_tokens_details.reasoning_tokens;
+  }
+  return 0;
+}
+
 /**
- * Transform vLLM OpenAI SSE stream:
+ * Transform SGLang / vLLM OpenAI SSE stream:
  * 1. Mirror delta.reasoning -> delta.reasoning_content so Llama Chat renders collapsible thinking.
  * 2. Compute live & final exact `timings` (TTFT, prefill TPS, decode TPS, token counts)
- *    from vLLM's `usage` + real stream clocks so Llama Chat displays live TPS metrics.
+ *    from upstream `usage` + real stream clocks so Llama Chat displays live TPS metrics.
+ * 3. Emit exact final usage summary via `onComplete` for D1 atomic usage analytics.
  */
-function createVllmToLlamaSseTransform(reqStartMs, estPromptN) {
+function createVllmToLlamaSseTransform(reqStartMs, estPromptN, onComplete = null) {
   const dec = new TextDecoder();
   const enc = new TextEncoder();
   let buf = "";
   let firstTokenMs = 0;
   let estPredictedN = 0;
   let lastEmitTimingsMs = 0;
+  let finalUsage = null;
+  let finalTimings = null;
+  let reported = false;
 
   function buildTimings(promptN, predictedN, nowMs) {
     const promptMs = Math.max(1, (firstTokenMs || nowMs) - reqStartMs);
@@ -431,12 +506,36 @@ function createVllmToLlamaSseTransform(reqStartMs, estPromptN) {
     };
   }
 
+  function finishReport() {
+    if (reported || typeof onComplete !== "function") return;
+    reported = true;
+    const nowMs = Date.now();
+    const durationMs = Math.max(1, nowMs - reqStartMs);
+    const promptTokens = Number(finalUsage?.prompt_tokens ?? estPromptN);
+    const completionTokens = Number(finalUsage?.completion_tokens ?? estPredictedN);
+    const reasoningTokens = extractReasoningTokens(finalUsage);
+    const totalTokens = Number(finalUsage?.total_tokens ?? (promptTokens + completionTokens));
+    const decodeTps = Number(
+      finalTimings?.predicted_per_second ??
+        buildTimings(promptTokens, completionTokens, nowMs).predicted_per_second
+    );
+    onComplete({
+      promptTokens,
+      completionTokens,
+      reasoningTokens,
+      totalTokens,
+      durationMs,
+      decodeTps,
+    });
+  }
+
   function processLine(rawLine) {
     if (!rawLine.startsWith("data:")) {
       return rawLine + "\n";
     }
     const payload = rawLine.slice(5).trim();
     if (!payload || payload === "[DONE]") {
+      if (payload === "[DONE]") finishReport();
       return rawLine + "\n";
     }
     try {
@@ -465,9 +564,11 @@ function createVllmToLlamaSseTransform(reqStartMs, estPromptN) {
       }
 
       if (obj.usage && typeof obj.usage.completion_tokens === "number") {
+        finalUsage = obj.usage;
         const exactPromptN = Number(obj.usage.prompt_tokens || estPromptN);
         const exactCompN = Number(obj.usage.completion_tokens || estPredictedN);
         obj.timings = buildTimings(exactPromptN, exactCompN, nowMs);
+        finalTimings = obj.timings;
         mutated = true;
       }
 
@@ -496,6 +597,7 @@ function createVllmToLlamaSseTransform(reqStartMs, estPromptN) {
       if (buf) {
         controller.enqueue(enc.encode(processLine(buf.replace(/\r$/, ""))));
       }
+      finishReport();
     },
   });
 }
@@ -541,8 +643,10 @@ export default {
       (path === "/api/status" || path === "/qwen4/api/status")
     ) {
       const internalAuthed = isInternalAuthed(request, env);
-      const clientAuthed = internalAuthed ? true : await isClientAuthed(request, env);
-      if (!clientAuthed && !internalAuthed) {
+      const identity = internalAuthed
+        ? { authed: true, userId: "admin", label: "Internal", role: "admin" }
+        : await resolveClientIdentity(request, env);
+      if (!identity.authed) {
         return jsonResp({
           authRequired: Boolean(env.ACCESS_PASSCODE),
           authed: false,
@@ -550,10 +654,11 @@ export default {
         });
       }
       const st = await loadState(env);
-      return jsonResp(buildPublicStatus(st, env, clientAuthed));
+      const userObj = { id: identity.userId, label: identity.label, role: identity.role };
+      return jsonResp(buildPublicStatus(st, env, true, userObj));
     }
 
-    // 2. Auth Login (with IP brute-force lockout) / Logout
+    // 2. Auth Login (multi-passcode with IP brute-force lockout) / Logout
     if (
       request.method === "POST" &&
       (path === "/api/auth/login" || path === "/qwen4/api/auth/login")
@@ -577,7 +682,19 @@ export default {
         return jsonResp({ ok: false, error: "Invalid JSON" }, 400);
       }
       const passcode = String(body.passcode || "").trim();
-      if (!env.ACCESS_PASSCODE || !timingSafeEqualStr(passcode, env.ACCESS_PASSCODE)) {
+
+      let matched = null;
+      if (env.ACCESS_PASSCODE && timingSafeEqualStr(passcode, env.ACCESS_PASSCODE)) {
+        matched = { id: "admin", label: "管理员", role: "admin", enabled: true };
+      } else if (passcode && env.USAGE_DB) {
+        matched = await findUserByPasscode(env, passcode);
+      }
+
+      if (matched && !matched.enabled) {
+        return jsonResp({ ok: false, error: "该访问口令已被管理员禁用" }, 403);
+      }
+
+      if (!matched) {
         const nextFails = rl.fails + 1;
         const lockSec = computeLockDurationSec(nextFails);
         const lockUntil = lockSec > 0 ? ts + lockSec : 0;
@@ -603,10 +720,20 @@ export default {
       if (rl.fails > 0 && typeof env.QWEN4_STATE.delete === "function") {
         await env.QWEN4_STATE.delete(rlKey);
       }
-      const token = await createSessionToken(env.SESSION_SECRET || env.ACCESS_PASSCODE);
+      if (matched.id !== "admin") {
+        ctx.waitUntil(touchUserSeen(env, matched.id));
+      }
+      const token = await createSessionToken(env.SESSION_SECRET || env.ACCESS_PASSCODE, {
+        userId: matched.id,
+        role: matched.role,
+      });
       const isHttps = url.protocol === "https:";
       const cookie = `${COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; Max-Age=${SESSION_TTL_SEC}; HttpOnly; SameSite=Strict${isHttps ? "; Secure" : ""}`;
-      return jsonResp({ ok: true }, 200, { "Set-Cookie": cookie });
+      return jsonResp(
+        { ok: true, user: { id: matched.id, label: matched.label, role: matched.role } },
+        200,
+        { "Set-Cookie": cookie }
+      );
     }
 
     if (
@@ -623,12 +750,90 @@ export default {
       request.method === "POST" &&
       (path === "/api/wake" || path === "/qwen4/api/wake")
     ) {
-      if (!(await isClientAuthed(request, env))) {
+      const identity = await resolveClientIdentity(request, env);
+      if (!identity.authed) {
         return jsonResp({ ok: false, error: "Unauthorized" }, 401);
       }
       const st = await loadState(env);
+      const wasSleeping = st.state === "sleeping";
       const updated = await touchActivity(env, st, { forceWake: true });
-      return jsonResp({ ok: true, status: buildPublicStatus(updated, env, true) });
+      if (wasSleeping) {
+        ctx.waitUntil(
+          recordWakeUsage(env, {
+            userId: identity.userId,
+            channel: identity.channel,
+            endpoint: "/api/wake",
+          })
+        );
+      }
+      return jsonResp({
+        ok: true,
+        status: buildPublicStatus(updated, env, true, {
+          id: identity.userId,
+          label: identity.label,
+          role: identity.role,
+        }),
+      });
+    }
+
+    // 3b. Admin Usage Analytics & Multi-User Management (/api/admin/*)
+    const adminMatch = path.match(/^(?:\/qwen4)?(\/api\/admin(?:\/.*)?)$/);
+    if (adminMatch) {
+      const internalAuthed = isInternalAuthed(request, env);
+      const identity = internalAuthed
+        ? { authed: true, userId: "admin", label: "Internal", role: "admin" }
+        : await resolveClientIdentity(request, env);
+      if (!identity.authed) {
+        return jsonResp({ ok: false, error: "Unauthorized" }, 401);
+      }
+      if (identity.role !== "admin") {
+        return jsonResp({ ok: false, error: "Forbidden: admin only" }, 403);
+      }
+      const adminSub = adminMatch[1];
+
+      if (request.method === "GET" && adminSub === "/api/admin/usage") {
+        const days = Number(url.searchParams.get("days") || 14);
+        const report = await getUsageReport(env, { days });
+        return jsonResp({ ok: true, ...report });
+      }
+
+      if (request.method === "GET" && adminSub === "/api/admin/users") {
+        const users = await listUsers(env);
+        return jsonResp({ ok: true, users });
+      }
+
+      if (request.method === "POST" && adminSub === "/api/admin/users") {
+        let body = {};
+        try {
+          body = await request.json();
+        } catch {
+          return jsonResp({ ok: false, error: "Invalid JSON" }, 400);
+        }
+        const res = await createUser(env, body);
+        return jsonResp(res, res.status || (res.ok ? 201 : 400));
+      }
+
+      const userIdMatch = adminSub.match(/^\/api\/admin\/users\/([^/]+)$/);
+      if (userIdMatch) {
+        const targetId = decodeURIComponent(userIdMatch[1]);
+        if (request.method === "PATCH") {
+          let body = {};
+          try {
+            body = await request.json();
+          } catch {
+            return jsonResp({ ok: false, error: "Invalid JSON" }, 400);
+          }
+          const res = await updateUser(env, targetId, body);
+          return jsonResp(res, res.status || (res.ok ? 200 : 400));
+        }
+        if (request.method === "DELETE") {
+          const purge = url.searchParams.get("purge") === "1";
+          const res = await deleteUser(env, targetId, { purgeUsage: purge });
+          return jsonResp(res, res.status || (res.ok ? 200 : 400));
+        }
+      }
+
+      return jsonResp({ ok: false, error: "Admin endpoint not found" }, 404);
     }
 
     // 4. Internal State Registration (Colab VM & colab-gpu-hunter)
@@ -651,6 +856,7 @@ export default {
       if (typeof body.gpu === "string" && body.gpu) st.gpu = body.gpu;
       if (typeof body.vramMib === "number" && body.vramMib > 0) st.vramMib = body.vramMib;
       if (typeof body.model === "string" && body.model) st.model = body.model;
+      if (typeof body.engine === "string" && body.engine) st.engine = body.engine;
       if (typeof body.backendUrl === "string") {
         const cleanUrl = body.backendUrl.trim().replace(/\/+$/, "");
         if (cleanUrl === "" || cleanUrl.startsWith("https://")) {
@@ -673,7 +879,7 @@ export default {
 
     // 5. Llama Chat Compatibility Endpoints (/props, /slots, /tokenize, /v1/streams/lookup)
     if (request.method === "GET" && (path === "/props" || path === "/qwen4/props")) {
-      if (!(await isClientAuthed(request, env))) {
+      if (!(await resolveClientIdentity(request, env)).authed) {
         return jsonResp({ error: { message: "Unauthorized" } }, 401);
       }
       const st = await loadState(env);
@@ -681,7 +887,7 @@ export default {
     }
 
     if (request.method === "GET" && (path === "/slots" || path === "/qwen4/slots")) {
-      if (!(await isClientAuthed(request, env))) {
+      if (!(await resolveClientIdentity(request, env)).authed) {
         return jsonResp({ error: { message: "Unauthorized" } }, 401);
       }
       return jsonResp([]);
@@ -692,7 +898,7 @@ export default {
     }
 
     if (request.method === "POST" && (path === "/tokenize" || path === "/qwen4/tokenize")) {
-      if (!(await isClientAuthed(request, env))) {
+      if (!(await resolveClientIdentity(request, env)).authed) {
         return jsonResp({ error: { message: "Unauthorized" } }, 401);
       }
       let body = {};
@@ -716,7 +922,8 @@ export default {
         });
       }
 
-      if (!(await isClientAuthed(request, env))) {
+      const identity = await resolveClientIdentity(request, env);
+      if (!identity.authed) {
         return jsonResp(
           { error: { message: "Unauthorized: invalid API key or session", type: "auth_error" } },
           401
@@ -765,11 +972,27 @@ export default {
       }
 
       if (!st.backendUrl || st.state !== "online") {
-        const updated = await touchActivity(env, st, { forceWake: true });
+        // Only wake GPU on actual inference POSTs, never on background GET/metadata probes
+        const shouldWake =
+          request.method === "POST" &&
+          (subPath === "/v1/chat/completions" || subPath === "/v1/responses");
+        const wasSleeping = st.state === "sleeping";
+        const updated = shouldWake ? await touchActivity(env, st, { forceWake: true }) : st;
+        if (shouldWake && wasSleeping) {
+          ctx.waitUntil(
+            recordWakeUsage(env, {
+              userId: identity.userId,
+              channel: identity.channel,
+              endpoint: subPath,
+            })
+          );
+        }
         return jsonResp(
           {
             error: {
-              message: `Colab Ultra GPU 当前状态：${updated.state}（${updated.stage || "准备中"}）。已触发自动唤醒，请稍候待 Qwen4-35B-A3B-FP8 加载完成后重试。`,
+              message: shouldWake
+                ? `Colab Ultra GPU 当前状态：${updated.state}（${updated.stage || "准备中"}）。已触发自动唤醒，请稍候待 Qwen4-35B-A3B-FP8 加载完成后重试。`
+                : `Colab Ultra GPU 当前休眠待机中（0 CU）。请发起对话或点击「唤醒 GPU」后再试。`,
               type: "service_unavailable",
               code: "gpu_warming",
               state: updated.state,
@@ -790,6 +1013,7 @@ export default {
       let forwardBody;
       let isStreamingChat = false;
       let estPromptN = 1;
+      let reqModel = st.model || env.MODEL_ID || "qwen4-35b-a3b";
       if (isChatPost) {
         let rawJson = {};
         try {
@@ -800,6 +1024,7 @@ export default {
         const sanitized = sanitizeChatBodyForVllm(rawJson, env);
         isStreamingChat = sanitized.stream === true;
         estPromptN = estimatePromptTokens(sanitized.messages);
+        reqModel = sanitized.model || reqModel;
         forwardBody = JSON.stringify(sanitized);
       } else if (request.method !== "GET" && request.method !== "HEAD") {
         forwardBody = request.body;
@@ -825,8 +1050,27 @@ export default {
         }
 
         if (isChatPost && isStreamingChat && upstreamResp.ok && upstreamResp.body && ct.includes("event-stream")) {
+          let resolveUsage;
+          const usageDone = new Promise((resolve) => {
+            resolveUsage = resolve;
+          });
+          ctx.waitUntil(
+            usageDone.then((summary) =>
+              summary
+                ? recordChatUsage(env, {
+                    userId: identity.userId,
+                    channel: identity.channel,
+                    endpoint: subPath,
+                    model: reqModel,
+                    engine: st.engine || "",
+                    status: upstreamResp.status,
+                    ...summary,
+                  })
+                : null
+            )
+          );
           const transformed = upstreamResp.body.pipeThrough(
-            createVllmToLlamaSseTransform(reqStartMs, estPromptN)
+            createVllmToLlamaSseTransform(reqStartMs, estPromptN, resolveUsage)
           );
           return new Response(transformed, {
             status: upstreamResp.status,
@@ -842,9 +1086,13 @@ export default {
           if (data.choices?.[0]?.message?.reasoning && !data.choices[0].message.reasoning_content) {
             data.choices[0].message.reasoning_content = data.choices[0].message.reasoning;
           }
+          const pN = Number(data.usage?.prompt_tokens ?? estPromptN);
+          const cN = Number(data.usage?.completion_tokens ?? 0);
+          const rN = extractReasoningTokens(data.usage);
+          const tN = Number(data.usage?.total_tokens ?? (pN + cN));
+          let decodeTps = 0;
           if (data.usage) {
-            const pN = Number(data.usage.prompt_tokens || estPromptN);
-            const cN = Number(data.usage.completion_tokens || 1);
+            decodeTps = Number(((cN * 1000) / Math.max(1, totalMs * 0.85)).toFixed(2));
             data.timings = {
               cache_n: 0,
               prompt_n: pN,
@@ -852,13 +1100,43 @@ export default {
               prompt_per_second: Number(((pN * 1000) / Math.max(1, totalMs * 0.15)).toFixed(2)),
               predicted_n: cN,
               predicted_ms: Number((totalMs * 0.85).toFixed(2)),
-              predicted_per_second: Number(((cN * 1000) / Math.max(1, totalMs * 0.85)).toFixed(2)),
+              predicted_per_second: decodeTps,
             };
           }
+          ctx.waitUntil(
+            recordChatUsage(env, {
+              userId: identity.userId,
+              channel: identity.channel,
+              endpoint: subPath,
+              model: reqModel,
+              engine: st.engine || "",
+              promptTokens: pN,
+              completionTokens: cN,
+              reasoningTokens: rN,
+              totalTokens: tN,
+              durationMs: totalMs,
+              decodeTps,
+              status: upstreamResp.status,
+            })
+          );
           return new Response(JSON.stringify(data), {
             status: upstreamResp.status,
             headers: respHeaders,
           });
+        }
+
+        if (request.method === "POST" && subPath === "/v1/responses" && upstreamResp.ok) {
+          ctx.waitUntil(
+            recordChatUsage(env, {
+              userId: identity.userId,
+              channel: identity.channel,
+              endpoint: subPath,
+              model: reqModel,
+              engine: st.engine || "",
+              durationMs: Math.max(1, Date.now() - reqStartMs),
+              status: upstreamResp.status,
+            })
+          );
         }
 
         return new Response(upstreamResp.body, {
@@ -880,13 +1158,43 @@ export default {
       }
     }
 
+    // 6b. Disable PWA Service Worker caching so expired sessions never loop on cached index.html
+    if (
+      request.method === "GET" &&
+      (path === "/service-worker.js" || path === "/sw.js")
+    ) {
+      const killSw = `self.addEventListener("install", () => self.skipWaiting());
+self.addEventListener("activate", (event) => {
+  event.waitUntil((async () => {
+    try {
+      const keys = await caches.keys();
+      await Promise.all(keys.map((k) => caches.delete(k)));
+    } catch {}
+    try { await self.registration.unregister(); } catch {}
+    try {
+      const clients = await self.clients.matchAll({ type: "window" });
+      for (const c of clients) c.navigate(c.url);
+    } catch {}
+  })());
+});
+`;
+      return new Response(killSw, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/javascript; charset=utf-8",
+          "Cache-Control": "no-store, no-cache, must-revalidate",
+          ...BASE_SECURITY_HEADERS,
+        },
+      });
+    }
+
     // 7. HTML Entrypoint (Passcode Gate -> Official @ggml-org/llama-chat with Colab GPU Status Overlay)
     if (
       request.method === "GET" &&
       (path === "/" || path === "/index.html" || path === "/qwen4" || path === "/qwen4/")
     ) {
-      const authed = await isCookieAuthed(request, env);
-      if (!authed) {
+      const cookieId = await resolveCookieIdentity(request, env);
+      if (!cookieId.authed) {
         return new Response(
           renderLoginGateHtml({ modelId: env.MODEL_ID || "qwen4-35b-a3b" }),
           {

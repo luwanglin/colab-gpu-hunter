@@ -149,6 +149,12 @@ class TestWorkloadsAndCli(unittest.TestCase):
             probe_cf = build_probe_script(cfg)
             ast.parse(probe_cf)
             self.assertIn("cloudflared", probe_cf)
+            self.assertIn("sglang", probe_cf)
+
+            cfg.workload.custom_script_path = REPO_ROOT / "workloads" / "sglang_qwen4_fp8.sh"
+            boot_sglang = build_remote_bootstrap_py(cfg)
+            ast.parse(boot_sglang)
+            self.assertIn("sglang[.]launch_server", boot_sglang)
             cfg.tunnel.enabled = True
             cfg.workload.extra_env = {}
 

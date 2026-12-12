@@ -208,7 +208,7 @@ try:
         if worker_ready and tunnel_ready and (not SPEC["llama_min_vram_mib"] or serves_selected_model(API_KEY)):
             print("BOOTSTRAP_OK", flush=True)
             raise SystemExit(0)
-    subprocess.run("pkill -f 'llama-server|cgh_tun_loop|cgh_custom_worker|cgh_cf_tunnel_loop|cloudflared|vllm serve' || true", shell=True)
+    subprocess.run("pkill -f 'llama-server|cgh_tun_loop|cgh_custom_worker|cgh_cf_tunnel_loop|cloudflared|vllm serve|sglang[.]launch_server|sglang serve' || true", shell=True)
     time.sleep(1)
 
     need_apt = []
@@ -371,7 +371,7 @@ def build_probe_script(cfg: HunterConfig) -> str:
         f"hurl = {health_url!r}\n"
         f"need_tun = {check_tun!r}\n"
         f"need_cf = {check_cf!r}\n"
-        "alive = True if kind == 'noop' else (subprocess.run('pgrep -f \"llama-server|cgh_custom_worker|vllm\"', shell=True).returncode == 0)\n"
+        "alive = True if kind == 'noop' else (subprocess.run('pgrep -f \"llama-server|cgh_custom_worker|vllm|sglang\"', shell=True).returncode == 0)\n"
         "tun = True\n"
         "if need_tun:\n"
         "    tun = (subprocess.run('pgrep -f \"cgh_tun_loop\"', shell=True).returncode == 0)\n"

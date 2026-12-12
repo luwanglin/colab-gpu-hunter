@@ -34,6 +34,7 @@ payload = {
     "gpu": gpu,
     "vramMib": int(vram) if vram.isdigit() else 0,
     "model": model,
+    "engine": "vllm",
 }
 if burl:
     payload["backendUrl"] = burl
@@ -74,21 +75,33 @@ if ! command -v uv >/dev/null 2>&1; then
 fi
 
 VENV_DIR="/content/vllm-venv"
+unset UV_SYSTEM_PYTHON UV_PYTHON
 if [[ ! -f "${VENV_DIR}/.qwen4_ready" ]]; then
   report_state "bootstrapping" "Installing vLLM nightly & Qwen4 dependencies (~2-3 min)"
   echo "[qwen4-vllm] Creating venv and installing vLLM nightly..."
-  uv venv --python 3.12 "$VENV_DIR" || uv venv "$VENV_DIR"
+  # Clean any partial venv from an interrupted prior attempt
+  rm -rf "$VENV_DIR"
+  uv venv --no-config --python 3.12 --managed-python "$VENV_DIR" || uv venv --no-config "$VENV_DIR"
   # shellcheck disable=SC1091
   source "${VENV_DIR}/bin/activate"
-  uv pip install -U vllm --torch-backend=auto --extra-index-url https://wheels.vllm.ai/nightly
-  uv pip install -U huggingface_hub hf_transfer tiktoken
+  uv pip install --no-config --python "${VENV_DIR}/bin/python" -U vllm --torch-backend=cu128 --extra-index-url https://wheels.vllm.ai/nightly
+  uv pip install --no-config --python "${VENV_DIR}/bin/python" -U huggingface_hub hf_transfer tiktoken
   echo "[qwen4-vllm] Preloading FlashInfer kernels (best effort)..."
-  flashinfer download-kernels || true
+  "${VENV_DIR}/bin/flashinfer" download-kernels || true
   touch "${VENV_DIR}/.qwen4_ready"
 else
   # shellcheck disable=SC1091
   source "${VENV_DIR}/bin/activate"
 fi
+
+# Ensure CUDA forward-compat libs (fixes cudaErrorUnsupportedPtxVersion on Colab G4/Blackwell)
+for cdir in /usr/local/cuda-12.8/compat /usr/local/cuda/compat; do
+  if [[ -d "$cdir" ]]; then
+    export LD_LIBRARY_PATH="${cdir}:${LD_LIBRARY_PATH:-}"
+  fi
+done
+VLLM_BIN="${VENV_DIR}/bin/vllm"
+echo "[qwen4-vllm] Using binary: ${VLLM_BIN}"
 
 # 3. Start cloudflared Quick Tunnel watchdog in background
 rm -f /tmp/cgh_tunnel_url /tmp/cgh_cloudflared.log
@@ -119,7 +132,7 @@ while true; do
         python3 - "$CF_WORKER_URL" "$CF_INTERNAL_TOKEN" "$GPU_NAME" "$VRAM_MIB" "$MODEL_ALIAS" "$URL" <<'PY' || true
 import json, sys, urllib.request
 base, token, gpu, vram, model, burl = sys.argv[1:7]
-payload = {"state": "online", "stage": "ready", "gpu": gpu, "vramMib": int(vram) if vram.isdigit() else 0, "model": model, "backendUrl": burl}
+payload = {"state": "online", "stage": "ready", "gpu": gpu, "vramMib": int(vram) if vram.isdigit() else 0, "model": model, "engine": "vllm", "backendUrl": burl}
 req = urllib.request.Request(base.rstrip("/") + "/internal/state", data=json.dumps(payload).encode(), headers={"Content-Type": "application/json", "X-Internal-Token": token, "User-Agent": "colab-gpu-hunter/1.0"}, method="POST")
 try:
     urllib.request.urlopen(req, timeout=10).read()
@@ -185,7 +198,7 @@ else
 fi
 
 VLLM_CMD=(
-  vllm serve "$MODEL_REPO"
+  "$VLLM_BIN" serve "$MODEL_REPO"
   --host 127.0.0.1
   --port "$LOCAL_PORT"
   --served-model-name "$MODEL_ALIAS"

@@ -328,7 +328,12 @@ def recover_bootstrap(client, cfg, account, session, endpoint, cell, deadline, s
                 rc, output = boot(left() - 12)
                 if rc == 0 and "BOOTSTRAP_OK" in output.splitlines():
                     return output
+                if "Worker exited early" in output:
+                    log("Worker process failed on retry; releasing GPU immediately to avoid CU waste.")
+                    return None
                 continue
+            if retried and "Worker exited early" in output:
+                return None
         if left() > 0:
             time.sleep(min(8, left()))
     return None
